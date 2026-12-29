@@ -44,6 +44,7 @@ private:
     StopResult requestStops();
     bool finishSession();
     bool closeSession();
+    bool selectedArm(unsigned id) const;
     bool checkLimits();
     bool checkStartupPose() const;
     using Feedback = std::array<ArmFeedback, 2>;  // Indexed by cabinet arm ID.
@@ -66,6 +67,7 @@ private:
     HY7CommanderRos2 commander_;
     std::vector < Joint > joints_;
     std::vector < unsigned > arms_;
+    std::vector < unsigned > monitor_arms_;
     Feedback feedback_ {};
     // BoxID 0 belongs to the controller. Only a latched guard failure
     // may take this lock from another thread to request GrpStop.
@@ -84,7 +86,8 @@ private:
     bool guarded_ = true, have_measurement_ = false;
     std::array < bool, 2 > started_ {};
     std::string host_;
-    bool active_ = false, control_ = false;
+    std::atomic<bool> active_ {false};
+    bool control_ = false;
     bool auto_enable_ = false;
     bool export_velocity_ = true;
     MotionLimits limits_ {};

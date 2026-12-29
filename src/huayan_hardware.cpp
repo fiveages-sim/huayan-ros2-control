@@ -1,5 +1,6 @@
 #include "huayan_ros2_control/huayan_hardware.h"
 #include <arpa/inet.h>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <pluginlib/class_list_macros.hpp>
@@ -19,12 +20,22 @@ bool HuayanHardware::reportError(unsigned id)
   return false;
 }
 
+bool HuayanHardware::selectedArm(unsigned id) const
+{
+  return std::find(arms_.begin(), arms_.end(), id) != arms_.end();
+}
+
 HuayanHardware::StopResult HuayanHardware::stop()
 {
   active_ = false;
-  joinGuard();
   have_measurement_ = false;
-  return requestStops();
+  StopResult result;
+  {
+    std::lock_guard lock(primary_mutex_);
+    result = requestStops();
+  }
+  joinGuard();
+  return result;
 }
 
 HuayanHardware::StopResult HuayanHardware::requestStops()
@@ -54,14 +65,16 @@ HuayanHardware::StopResult HuayanHardware::requestStops()
 bool HuayanHardware::finishSession()
 {
   const auto result = stop();
-  if (!commander_.ownsEnable()) {return result == StopResult::Accepted;}
+  if (!commander_.ownsEnable()) {
+    return result == StopResult::Accepted && !commander_.disableFailed();
+  }
   const bool verified = commander_.finishEnable();
-  second_stop_pending_ = false;
   if (!verified) {
     fault_ = true;
     RCLCPP_ERROR(get_logger(), "HY7 disable not confirmed. Check both arms on site.");
     return reportError(0);
   }
+  second_stop_pending_ = false;
   started_ = {};
   RCLCPP_INFO(get_logger(), "HY7 both arms disabled and stationary (FSM 24)");
   if (result == StopResult::SecondStateRejection) {
@@ -124,17 +137,36 @@ bool HuayanHardware::snapshot(bool starting, bool servo_started)
 {
   if (!commander_.isConnected() || fault_) {return false;}
   stamp_ = Clock::now();
-  for (auto id : arms_) {
+  const bool active = active_.load();
+  for (auto id : monitor_arms_) {
     auto & fb = feedback_[id];
-    if (!commander_.getCurrentJointStatus(id, fb, !active_ || export_velocity_)) {
-      return reportError(id);
-    }
-    const bool servo_motion = fb.fsm == 25 && (active_ || (servo_started && started_[id]));
-    const bool standby = fb.fsm == 33 && (!starting || !fb.moving);
-    if (control_ && (active_ || starting) && (!fb.ready || (!standby && !servo_motion))) {
-      RCLCPP_ERROR(get_logger(), "arm=%u unsafe state fsm=%d moving=%d ready=%d",
-        id, fb.fsm, fb.moving, fb.ready);
-      return false;
+    const bool selected = selectedArm(id);
+    const bool ok = selected ?
+      commander_.getCurrentJointStatus(id, fb, !active || export_velocity_) :
+      commander_.readStatus(id, fb);
+    if (!ok) {return reportError(id);}
+    if (control_ && (active || starting)) {
+      if (!fb.ready) {
+        RCLCPP_ERROR(get_logger(), "arm=%u unsafe state fsm=%d moving=%d ready=%d",
+          id, fb.fsm, fb.moving, fb.ready);
+        return false;
+      }
+      if (servo_started || active) {
+        if (selected) {
+          if (fb.fsm != 25) {
+            RCLCPP_ERROR(get_logger(), "arm=%u expected Moving(25), got fsm=%d", id, fb.fsm);
+            return false;
+          }
+        } else if ((fb.fsm != 33 && fb.fsm != 25) || (fb.fsm == 33 && fb.moving)) {
+          RCLCPP_ERROR(get_logger(), "arm=%u unexpected monitored state fsm=%d moving=%d",
+            id, fb.fsm, fb.moving);
+          return false;
+        }
+      } else if (fb.fsm != 33 || fb.moving) {
+        RCLCPP_ERROR(get_logger(), "arm=%u expected stationary Standby(33), got fsm=%d moving=%d",
+          id, fb.fsm, fb.moving);
+        return false;
+      }
     }
   }
   if (control_ && starting && !checkStartupPose()) {return false;}
@@ -298,6 +330,8 @@ Callback HuayanHardware::on_init(
         };
       limits_ = {positive("max_velocity"), positive("max_acceleration"), positive("max_jerk")};
     }
+    monitor_arms_ = arms_;
+    if (control_ && auto_enable_) {monitor_arms_ = {0u, 1u};}
     if (info_.joints.size() != 7 * arms_.size()) {throw std::invalid_argument("wrong joint count");}
     export_velocity_ = !(control_ && arms_.size() == 2 &&
       info_.joints.front().state_interfaces.size() == 1);
@@ -344,8 +378,7 @@ Callback HuayanHardware::on_configure(const State &)
   if (!commander_.init(host_)) {reportError(0); return Callback::ERROR;}
   fault_ = false;
   // Automatic enable affects both arms, including in single-arm mode.
-  for (unsigned id : {0u, 1u}) {
-    if (!auto_enable_ && arms_.size() == 1 && arms_.front() != id) {continue;}
+  for (unsigned id : monitor_arms_) {
     if (!commander_.checkModel(id)) {
       reportError(id);
       closeSession();
@@ -355,7 +388,7 @@ Callback HuayanHardware::on_configure(const State &)
   if (guarded_) {
     auto & session = guard_.session;
     bool ok = session.init(host_);
-    for (auto id : arms_) {
+    for (auto id : monitor_arms_) {
       ArmFeedback status{};
       ok = ok && session.checkModel(id) && session.readStatus(id, status);
     }
@@ -402,6 +435,13 @@ Callback HuayanHardware::on_activate(const State &)
         return Callback::ERROR;
       }
     }
+    if (!commander_.waitForServo(arms_)) {
+      RCLCPP_ERROR(get_logger(), "HY7 StartServo %s rc=%d",
+        commander_.operation(), commander_.error());
+      fault_ = true;
+      finishSession();
+      return Callback::ERROR;
+    }
     const auto started = Clock::now();
     // StartServo can outlast the preflight sample. Never re-date an old measurement.
     bool ok = snapshot(true, true) && rclcpp::ok();
@@ -420,12 +460,12 @@ Callback HuayanHardware::on_activate(const State &)
       ok, attempted, Ms(started - begin).count(), Ms(refreshed - started).count(), Ms(end - refreshed).count());
     if (!ok) {return Callback::ERROR;}
   }
+  active_ = true;
   if (guarded_ && !startGuard()) {
     fault_ = true;
     finishSession();
     return Callback::ERROR;
   }
-  active_ = true;
   return Callback::SUCCESS;
 }
 

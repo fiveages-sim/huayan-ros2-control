@@ -55,7 +55,7 @@ void HuayanHardware::guardFault()
 
 bool HuayanHardware::checkGuard()
 {
-  for (auto id : arms_) {
+  for (auto id : monitor_arms_) {
     if (fault_) {return false;}
     ArmFeedback status{};
     if (!guard_.session.readStatus(id, status)) {
@@ -65,11 +65,18 @@ bool HuayanHardware::checkGuard()
       return false;
     }
     // Feedback-only sessions can observe a disabled cabinet.
-    if (control_ && (!status.ready || (status.fsm != 33 && status.fsm != 25))) {
-      guardFault();
-      RCLCPP_ERROR(get_logger(), "HY7 guard arm=%u unsafe state fsm=%d ready=%d",
-        id, status.fsm, status.ready);
-      return false;
+    if (control_ && active_.load()) {
+      const bool selected = selectedArm(id);
+      const bool invalid = selected ?
+        (!status.ready || status.fsm != 25) :
+        (!status.ready || (status.fsm != 33 && status.fsm != 25) ||
+        (status.fsm == 33 && status.moving));
+      if (invalid) {
+        guardFault();
+        RCLCPP_ERROR(get_logger(), "HY7 guard arm=%u unsafe state fsm=%d ready=%d",
+          id, status.fsm, status.ready);
+        return false;
+      }
     }
   }
   return true;

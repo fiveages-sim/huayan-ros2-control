@@ -2,6 +2,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 namespace huayan_ros2_control
 {
@@ -12,6 +13,7 @@ namespace huayan_ros2_control
   {
     JointArray position {}, velocity {};
     int fsm = -1;
+    int brake = -1;
     bool ready = false, moving = false, safe = false, disabled = false;
   };
 
@@ -45,6 +47,7 @@ protected:
 
 private:
     const unsigned box_;
+    int lock_fd_ = -1;
     bool connected_ = false;
     const char * operation_ = "";
     int error_ = 0;
@@ -61,6 +64,8 @@ public:
     bool enableOnce();
     bool finishEnable();
     bool ownsEnable() const {return disable_pending_;}
+    bool disableFailed() const {return disable_failed_;}
+    bool waitForServo(const std::vector<unsigned> & arms);
     bool startServo(unsigned id, double cycle_s);
     bool servoJ(unsigned id, const JointArray & target);
     int stop(unsigned id);
@@ -70,6 +75,6 @@ private:
     int waitForState(Phase phase);
     enum class EnableAction {None, Enable, Adopt};
     EnableAction prepared_ = EnableAction::None;
-    bool enable_attempted_ = false, disable_pending_ = false;
+    bool enable_attempted_ = false, disable_pending_ = false, disable_failed_ = false;
   };
 }  // namespace huayan_ros2_control

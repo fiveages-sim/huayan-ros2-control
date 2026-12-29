@@ -5,6 +5,10 @@
 #include <thread>
 #include <cmath>
 #include <vector>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "HR_Pro.h"
 
 namespace huayan_ros2_control
@@ -12,6 +16,29 @@ namespace huayan_ros2_control
 namespace
 {
 std::atomic_flag in_use[2] = {ATOMIC_FLAG_INIT, ATOMIC_FLAG_INIT};
+
+constexpr const char * session_lock_path = "/tmp/huayan-hy7-session.lock";
+
+bool acquireSessionLock(int & fd)
+{
+  fd = open(session_lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+  if (fd < 0) {return false;}
+  struct stat st {};
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0 || fstat(fd, &st) != 0 ||
+    !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1)
+  {
+    close(fd);
+    fd = -1;
+    return false;
+  }
+  return true;
+}
+
+void releaseSessionLock(int & fd)
+{
+  if (fd >= 0) {close(fd);}
+  fd = -1;
+}
 
 JointsData emptySample()
 {
@@ -36,16 +63,24 @@ bool HY7FeedbackSession::check(const char * operation, int code)
 bool HY7FeedbackSession::init(const std::string & host)
 {
   if (in_use[box_].test_and_set()) {return check("BoxID already in use", -1);}
+  if (box_ == 0 && !acquireSessionLock(lock_fd_)) {
+    in_use[box_].clear();
+    return check("HY7 session lock unavailable", -1);
+  }
   connected_ = check("Connect", HRIF_Connect(box_, host.c_str(), 10003));
-  if (!connected_) {in_use[box_].clear();}
+  if (!connected_) {
+    releaseSessionLock(lock_fd_);
+    in_use[box_].clear();
+  }
   return connected_;
 }
 
 bool HY7FeedbackSession::disconnect()
 {
-  if (!connected_) {return true;}
+  if (!connected_) {releaseSessionLock(lock_fd_); return true;}
   if (!check("DisConnect", HRIF_DisConnect(box_))) {return false;}
   connected_ = false;
+  releaseSessionLock(lock_fd_);
   in_use[box_].clear();
   return true;
 }
@@ -93,8 +128,9 @@ bool HY7FeedbackSession::readStatus(unsigned id, ArmFeedback & feedback)
     !check("ReadCurFSMFromCPS", HRIF_ReadCurFSMFromCPS(box_, id, feedback.fsm)) ||
     !check("ReadEmergencyInfo", HRIF_ReadEmergencyInfo(box_, id, e, s, g, h))) {return false;}
   feedback.moving = a[0] != 0;
+  feedback.brake = a[5];
   feedback.safe = !e && !s && !g && !h && !a[2] && !a[3] && !a[6] &&
-    !a[7] && !a[8] && a[9] == 1;
+    !a[7] && !a[8] && a[9] == 1 && a[10] == 1;
   feedback.ready = feedback.safe && a[1] == 1;
   feedback.disabled = a[1] == 0;
   return true;
@@ -124,21 +160,28 @@ bool HY7FeedbackSession::readJoints(unsigned id, ArmFeedback & feedback, bool re
 int HY7CommanderRos2::waitForState(Phase phase)
 {
   using namespace std::chrono_literals;
-  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
   const bool enabling = phase == Phase::Enabling;
   const int target = phase == Phase::Disabling ? 24 : 33;
+  int matched = -1;
+  int samples = 0;
   while (std::chrono::steady_clock::now() < deadline) {
     ArmFeedback left{}, right{};
     if (!readStatus(0, left) || !readStatus(1, right)) {return 0;}
     if (!left.safe || !right.safe) {return check("unsafe controller state", -1);}
     if (enabling && (left.moving || right.moving)) {return check("not stationary", -1);}
-    const bool disabled = left.disabled && right.disabled;
+    const bool disabled = left.disabled && right.disabled &&
+      left.brake == 0 && right.brake == 0;
     const bool ready = left.ready && right.ready;
-    if (left.fsm == right.fsm && !left.moving && !right.moving &&
+    const bool matches = left.fsm == right.fsm && !left.moving && !right.moving &&
       ((left.fsm == target && (target == 24 ? disabled : ready)) ||
-      (phase == Phase::Stopping && left.fsm == 24 && disabled)))
-    {
-      return left.fsm;
+      (phase == Phase::Stopping && left.fsm == 24 && disabled));
+    if (matches) {
+      if (matched == left.fsm) {++samples;} else {matched = left.fsm; samples = 1;}
+      if (samples >= 3) {return left.fsm;}
+    } else {
+      matched = -1;
+      samples = 0;
     }
     for (int state : {left.fsm, right.fsm}) {
       // The vendor state example lists faults but does not enumerate all transitions.
@@ -162,20 +205,65 @@ bool HY7CommanderRos2::preflightEnable(std::array<ArmFeedback, 2> & feedback)
 {
   if (!isConnected() || enable_attempted_) {return check("enable not permitted", -1);}
   enable_attempted_ = true;
-  for (unsigned id : {0u, 1u}) {
-    auto & fb = feedback[id];
-    if (!getCurrentJointStatus(id, fb)) {return false;}
-    const bool disabled = fb.fsm == 24 && fb.disabled;
-    const bool enabled = fb.fsm == 33 && fb.ready;
-    if (!fb.safe || fb.moving || !(disabled || enabled)) {
-      return check("expected safe stationary arms in FSM 24 or 33", fb.fsm);
+  using namespace std::chrono_literals;
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  int previous = -1;
+  int samples = 0;
+  while (std::chrono::steady_clock::now() < deadline) {
+    int state = -1;
+    for (unsigned id : {0u, 1u}) {
+      auto & fb = feedback[id];
+      if (!getCurrentJointStatus(id, fb)) {return false;}
+      const bool disabled = fb.fsm == 24 && fb.disabled && fb.brake == 0;
+      const bool enabled = fb.fsm == 33 && fb.ready;
+      if (!fb.safe || fb.moving || !(disabled || enabled)) {
+        return check("expected safe stationary arms in FSM 24 or 33", fb.fsm);
+      }
+      if (id == 0) {
+        state = fb.fsm;
+      } else if (fb.fsm != state) {
+        return check("inconsistent arm states at startup", fb.fsm);
+      }
     }
+    if (previous != -1 && state != previous) {
+      return check("controller state changed during enable preflight", state);
+    }
+    previous = state;
+    if (++samples >= 3) {
+      prepared_ = state == 33 ? EnableAction::Adopt : EnableAction::Enable;
+      return true;
+    }
+    std::this_thread::sleep_for(50ms);
   }
-  if (feedback[0].fsm != feedback[1].fsm) {
-    return check("inconsistent arm states at startup", feedback[1].fsm);
+  return check("controller state timeout", previous);
+}
+
+bool HY7CommanderRos2::waitForServo(const std::vector<unsigned> & arms)
+{
+  using namespace std::chrono_literals;
+  const auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    bool all_moving = true;
+    for (auto id : arms) {
+      ArmFeedback fb{};
+      if (!readStatus(id, fb)) {return false;}
+      if (!fb.safe) {return check("unsafe controller state before Servo", fb.fsm);}
+      if (fb.fsm == 25) {
+        if (!fb.ready) {return check("servo state not enabled", fb.fsm);}
+      } else if (fb.fsm == 33) {
+        if (!fb.ready) {return check("standby not enabled", fb.fsm);}
+        if (fb.moving) {return check("standby not stationary", fb.fsm);}
+        all_moving = false;
+      } else if (fb.fsm == 23) {
+        all_moving = false;
+      } else {
+        return check("unexpected controller FSM before Servo", fb.fsm);
+      }
+    }
+    if (all_moving) {return true;}
+    std::this_thread::sleep_for(10ms);
   }
-  prepared_ = feedback[0].fsm == 33 ? EnableAction::Adopt : EnableAction::Enable;
-  return true;
+  return check("controller state timeout", 25);
 }
 
 bool HY7CommanderRos2::enableOnce()
@@ -186,6 +274,7 @@ bool HY7CommanderRos2::enableOnce()
   const auto action = prepared_;
   prepared_ = EnableAction::None;
   // Both paths own shutdown. A lost enable reply may conceal an accepted request.
+  disable_failed_ = false;
   disable_pending_ = true;
   if (action == EnableAction::Adopt) {return true;}
   return check("GrpEnable", HRIF_GrpEnable(0, 0)) && waitForState(Phase::Enabling) == 33;
@@ -193,15 +282,25 @@ bool HY7CommanderRos2::enableOnce()
 
 bool HY7CommanderRos2::finishEnable()
 {
-  if (!disable_pending_) {return true;}
+  if (!disable_pending_) {return !disable_failed_;}
   const int state = waitForState(Phase::Stopping);
-  if (state != 33) {disable_pending_ = false; return state == 24;}
+  if (state != 33) {
+    disable_pending_ = false;
+    const bool off = state == 24;
+    disable_failed_ = !off;
+    return off;
+  }
   const bool accepted = check("GrpDisable", HRIF_GrpDisable(0, 0));
   const int disable_error = error();
   const bool off = waitForState(Phase::Disabling) == 24;
   if (!accepted) {check("GrpDisable", disable_error);}
   disable_pending_ = false;
-  return accepted && off;
+  if (!accepted || !off) {
+    disable_failed_ = true;
+    return false;
+  }
+  disable_failed_ = false;
+  return true;
 }
 
 bool HY7CommanderRos2::startServo(unsigned id, double cycle_s)
