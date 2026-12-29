@@ -1,9 +1,7 @@
 #pragma once
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <mutex>
-#include <thread>
 #include <vector>
 #include "hardware_interface/system_interface.hpp"
 #include "huayan_ros2_control/command.h"
@@ -44,22 +42,14 @@ private:
     StopResult requestStops();
     bool finishSession();
     bool closeSession();
-    bool selectedArm(unsigned id) const;
-    bool checkLimits();
+    bool loadJointLimits();
     bool checkStartupPose() const;
     using Feedback = std::array<ArmFeedback, 2>;  // Indexed by cabinet arm ID.
     using Targets = std::array<JointArray, 2>;   // Indexed by configured arm order.
-    bool readMeasured();
     bool publishFeedback();
-    bool snapshot(bool starting = false, bool servo_started = false);
+    bool snapshot();
     bool collectTargets(Targets & target, bool first);
     bool dispatch(const Targets & target, Clock::time_point sampled_at, bool first);
-    bool startGuard();
-    void guardLoop();
-    bool guardFresh() const;
-    bool checkGuard();
-    void guardFault();
-    void joinGuard();
     bool push(bool first);
     bool reportError(unsigned id);
     Result fail(const char * why);
@@ -67,30 +57,13 @@ private:
     HY7CommanderRos2 commander_;
     std::vector < Joint > joints_;
     std::vector < unsigned > arms_;
-    std::vector < unsigned > monitor_arms_;
     Feedback feedback_ {};
-    // BoxID 0 belongs to the controller. Only a latched guard failure
-    // may take this lock from another thread to request GrpStop.
     std::mutex primary_mutex_;
-    struct Guard
-    {
-      HY7FeedbackSession session{HY7FeedbackSession::Channel::Secondary};
-      std::thread thread;
-      std::mutex mutex;
-      std::condition_variable wake;
-      bool closing = false;
-      Clock::duration period{};
-      std::atomic<Clock::time_point> sampled_at{Clock::time_point{}};
-    } guard_;
     std::atomic<bool> fault_ {false};
-    bool guarded_ = true, have_measurement_ = false;
     std::array < bool, 2 > started_ {};
-    std::string host_;
+    std::string device_ip_;
     std::atomic<bool> active_ {false};
-    bool control_ = false;
-    bool auto_enable_ = false;
     bool export_velocity_ = true;
-    MotionLimits limits_ {};
     std::chrono::duration<double> cycle_ {}, max_gap_ {};
     Clock::time_point stamp_ {}, last_push_ {}, read_end_ {};
     std::array<Clock::duration, 2> servo_elapsed_ {};

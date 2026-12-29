@@ -89,16 +89,15 @@ install -m644 "$SDK/lib/libHR_Pro.dll" "$SDK/lib/libHR_Pro.dll.a" \
 
 ## CMake 集成
 
-包内默认的 `HUAYAN_SDK_ROOT` 是 `external/hy7_cpp_examples`。CMake 在 Linux x86_64 上优先
-使用 `lib/Linux/x86_64/libHR_Pro.so`；如果 `HUAYAN_SDK_ROOT` 指向的是解压后的厂家原始目录
-（库在扁平的 `lib/libHR_Pro.so`），CMake 也会兼容该布局。
+包内默认的 `HUAYAN_SDK_ROOT` 是 `external/hy7_cpp_examples`。CMake 在 Linux x86_64 上使用
+`lib/Linux/x86_64/libHR_Pro.so`，SDK 根目录需要保持本目录的平台布局。
 
 使用其他位置的 SDK 编译：
 
 ```bash
 colcon build --packages-select huayan_ros2_control \
   --cmake-args -DCMAKE_BUILD_TYPE=Release \
-  -DHUAYAN_SDK_ROOT=/path/to/extracted/hy7_cpp_examples
+  -DHUAYAN_SDK_ROOT=/path/to/sdk_root
 ```
 
 从其他 SDK 路径切回包内默认目录时，需要加 `--cmake-clean-cache` 重新配置。当前 CMake

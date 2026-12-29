@@ -1,5 +1,5 @@
 <library path="huayan_ros2_control">
   <class name="huayan_ros2_control/HuayanHardware" type="huayan_ros2_control::HuayanHardware" base_class_type="hardware_interface::SystemInterface">
-    <description>HY7 single and dual arm feedback and position control</description>
+    <description>HY7 single and dual arm position control</description>
   </class>
 </library>
