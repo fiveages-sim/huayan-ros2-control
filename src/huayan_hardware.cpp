@@ -9,6 +9,13 @@ namespace huayan_ros2_control
 {
 using namespace std::chrono_literals;
 
+namespace
+{
+// Limit commands to 95% of the controller-reported range, centered on the range midpoint.
+// Feedback and startup pose checks still use the original controller-reported range.
+constexpr double kCommandLimitScale = 0.95;
+}
+
 HuayanHardware::~HuayanHardware()
 {
   closeSession();
@@ -100,8 +107,13 @@ bool HuayanHardware::loadJointLimits()
     JointArray lower{}, upper{};
     if (!commander_.readJointRange(arms_[i], lower, upper)) {return reportError(arms_[i]);}
     for (size_t k = 0; k < 7; ++k) {
-      joints_[i * 7 + k].lower = lower[k];
-      joints_[i * 7 + k].upper = upper[k];
+      auto & j = joints_[i * 7 + k];
+      j.lower = lower[k];
+      j.upper = upper[k];
+      const double center = (lower[k] + upper[k]) * 0.5;
+      const double half_span = (upper[k] - lower[k]) * 0.5;
+      j.command_lower = center - half_span * kCommandLimitScale;
+      j.command_upper = center + half_span * kCommandLimitScale;
     }
   }
   return true;
@@ -164,11 +176,11 @@ bool HuayanHardware::collectTargets(Targets & target, bool first)
       RCLCPP_ERROR(get_logger(), "%s rejected non-finite command", j.pos.c_str());
       return false;
     }
-    if (q < j.lower || q > j.upper) {
-      const double clipped = std::clamp(q, j.lower, j.upper);
+    if (q < j.command_lower || q > j.command_upper) {
+      const double clipped = std::clamp(q, j.command_lower, j.command_upper);
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
-        "%s clipped command %g to %g within SDK range [%g, %g]",
-        j.pos.c_str(), q, clipped, j.lower, j.upper);
+        "%s clipped command %g to %g within scaled command range [%g, %g]",
+        j.pos.c_str(), q, clipped, j.command_lower, j.command_upper);
       q = clipped;
     }
   }

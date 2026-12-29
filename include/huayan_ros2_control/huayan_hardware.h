@@ -31,7 +31,8 @@ private:
     struct Joint
     {
       std::string pos, vel;
-      double lower, upper;
+      double lower = 0, upper = 0;  // Controller-reported range, used for startup checks.
+      double command_lower = 0, command_upper = 0;  // 95% of the range centered on its midpoint.
       hardware_interface::StateInterface::SharedPtr position_handle {}, velocity_handle {};
       hardware_interface::CommandInterface::SharedPtr command_handle {};
       double q = 0;
