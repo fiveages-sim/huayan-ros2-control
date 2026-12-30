@@ -3,15 +3,12 @@
 #include <arpa/inet.h>
 #include <chrono>
 #include <stdexcept>
-#include <thread>
 
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/logging.hpp>
 
 namespace huayan_ros2_control
 {
-using namespace std::chrono_literals;
-
 Callback HuayanHardware::on_init(
   const hardware_interface::HardwareComponentInterfaceParams & params)
 {
@@ -38,7 +35,6 @@ Callback HuayanHardware::on_init(
       throw std::invalid_argument("invalid topology");
     }
     if (!info_.rw_rate) {throw std::invalid_argument("positive rw_rate required");}
-    commander_.cycle_ = std::chrono::duration<double>(1.0 / info_.rw_rate);
     if (info_.joints.size() != 7 * commander_.arms_.size()) {
       throw std::invalid_argument("wrong joint count");
     }
@@ -118,25 +114,37 @@ Callback HuayanHardware::on_activate(const State &)
     commander_.finishSession();
     return Callback::ERROR;
   }
-  if (!commander_.snapshot() || !rclcpp::ok()) {
+  if (!commander_.openHighSpeed()) {
     commander_.finishSession();
     return Callback::ERROR;
   }
-  for (auto id : commander_.arms_) {
+  if (!commander_.snapshot() || !rclcpp::ok()) {
+    commander_.fault_ = true;
+    commander_.finishSession();
+    return Callback::ERROR;
+  }
+  HY7CommanderRos2::Targets targets {};
+  if (!commander_.collectTargets(targets, true)) {
+    commander_.fault_ = true;
+    commander_.finishSession();
+    return Callback::ERROR;
+  }
+  for (size_t i = 0; i < commander_.arms_.size(); ++i) {
+    const auto id = commander_.arms_[i];
     commander_.started_[id] = true;
-    if (!commander_.startServo(id, commander_.cycle_.count())) {
+    if (!commander_.startServo(id) || !commander_.servoJ(id, targets[i])) {
       commander_.reportError(id);
-      int read_fsm = -1;
-      if (commander_.readFsm(read_fsm)) {
-        RCLCPP_ERROR(get_logger(), "HY7 arm=%u StartServo rejected in FSM=%d (Standby=%d required)",
-          id, read_fsm, static_cast<int>(Fsm::Standby));
-      }
       commander_.fault_ = true;
       commander_.finishSession();
       return Callback::ERROR;
     }
   }
-  std::this_thread::sleep_for(10ms);
+  if (!commander_.waitForServoStart()) {
+    commander_.reportError(0);
+    commander_.fault_ = true;
+    commander_.finishSession();
+    return Callback::ERROR;
+  }
   bool ok = commander_.snapshot() && rclcpp::ok();
   if (ok) {
     for (auto & j : commander_.joints_) {

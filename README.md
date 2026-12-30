@@ -3,9 +3,10 @@
 华沿（Huayan）HY7 单臂/双臂机械臂的 ROS 2 Jazzy `ros2_control` 位置控制硬件插件，插件名为
 `huayan_ros2_control/HuayanHardware`。
 
-本包负责把 HY7 控制柜接入 `ros2_control` 和 OCS2 控制器链：支持单臂或双臂关节位置控制，
-通过 HRIF/ServoJ 周期下发位置目标，读取关节位置和可选速度；支持 `dual`、`left`、`right`
-三种拓扑，自动管理共享使能和关闭，并在初始化时从控制柜读取关节范围、按范围裁切下发目标。
+本包负责把 HY7 控制柜接入 `ros2_control` 和 OCS2 控制器链。10003 端口用于连接、状态机、
+使能和启动配置；每个控制周期通过 8892 高速下发 ServoJ 位置目标，并通过 8893/8894 高速读取
+左右臂状态。插件支持单臂或双臂关节位置控制、`dual`/`left`/`right` 三种拓扑，自动管理
+共享使能和关闭，并在初始化时从控制柜读取关节范围、按范围裁切下发目标。
 
 插件不提供力矩/速度控制模式、夹爪、力传感器、抱闸释放或速度倍率修改。启动时会在
 `on_configure` 阶段检查控制器状态机，并按需尝试复位、重新上电和初始化控制器。单臂模式
@@ -141,9 +142,10 @@ ros2 control set_hardware_component_state HY7_System inactive
 - 运行中下发目标时，每个关节的指令上下限在控制柜返回范围的两端各向内收缩 3°
   （常量 `kCommandLimitMargin = 3°`）；超出的目标会被裁切到边界。读取并发布的实测位置
   保持原始值，不在反馈中裁切。
-- 随包 YAML 中 `controller_manager` 和 `ocs2_arm_controller` 的 `update_rate` 都是 100 Hz；
-  MPC 频率在双臂配置中为 50 Hz，单臂配置中为 100 Hz。插件使用硬件频率 `info_.rw_rate`
-  设置 ServoJ 周期为 `1 / rw_rate` 秒，前瞻时间固定 0.05 s。修改 YAML 频率后需要重启。
+- 随包 YAML 中 `controller_manager` 和 `ocs2_arm_controller` 的 `update_rate` 都是 250 Hz；
+  MPC 频率在双臂和单臂配置中均为 100 Hz。高速读写随 `controller_manager` 的
+  `read`/`write` 周期执行；8892 的 ServoJ 启动参数固定为增益 4000、前瞻 0.05 s、模式 1。
+  修改 YAML 频率后需要重启硬件组件。
 
 ### 4. 自动使能与关闭
 
@@ -167,15 +169,20 @@ ros2 control set_hardware_component_state HY7_System inactive
 2. 如果 FSM 为 `Disabled(24)`，执行 `GrpEnable(0,0)`，控制器进入
    `Disabled(24) → Standby(33)` 的变迁；如果已经是 `Standby(33)`，直接复用，不重复使能；
 3. 每 20 ms 通过 `ReadCurFSMFromCPS` 读取状态机，最多等待 30 s，直到进入 `Standby(33)`；
-4. 对配置选中的每只手臂执行 `StartServo(id, 1/rw_rate, 0.05)`；
-5. 等待 10 ms，重新读取关节位置，同步命令接口并下发首个保持目标。
+4. 打开高速链路：每只选中手臂一条 8892 连接，以及对应的 8893/8894 状态流；等待两帧有效
+   状态反馈；
+5. 对每只选中手臂通过 8892 发送 `StartServo` 和当前位置保持命令，并持续发送保持命令，
+   直到该臂确认进入 ServoJ FSM 25（最多 2 s）；
+6. 重新从状态流读取位置，同步全部 `position` 命令接口并再下发一次保持命令，然后开始周期
+   读写。
 
 `GrpEnable` 的返回码只表示命令是否被接受，不代表已经进入 `Standby(33)`。如果等待超时或
 读取 FSM 失败，驱动拒绝激活并记录当前 FSM；此时控制器仍可能处于过渡、报警或急停状态，需要
 按现场流程处理。
 
-关闭时，驱动先停止已启动的手臂，再等待共享状态机回到 `Standby(33)`，然后执行
-`GrpDisable(0,0)` 并等待进入 `Disabled(24)`。每个状态等待最多 30 s。双臂关闭时，如果左臂
+关闭时，驱动先通过 8892 给已启动手臂发送 `StopServo`，等待 20 ms 后关闭高速链路，再对已
+启动手臂执行 `GrpStop`，等待共享状态机回到 `Standby(33)`，然后执行 `GrpDisable(0,0)` 并
+等待进入 `Disabled(24)`。每个状态等待最多 30 s。双臂关闭时，如果左臂
 `GrpStop` 已被接受而右臂随后返回 `40102`，这是共享状态机已经进入 `Stopping(27)` 的正常
 表现：驱动不再把这次拒绝当作额外故障，而是等待状态回到 `Standby(33)` 后继续去使能。只有
 等待超时、`GrpDisable` 被拒绝或读取 FSM 失败时才会记录错误。
@@ -214,7 +221,9 @@ ros2 control set_hardware_component_state HY7_System inactive
 - HY7 的使能和状态机由双臂共享；即使单臂模式，另一只手臂也处于控制器的使能管理范围内。
   操作前必须确认两臂的安全空间，不能只检查被控制的那只手臂。
 - 驱动在周期中不检测急停、安全光幕、安全 IO、碰撞或故障码；这些状态只能通过控制柜自身
-  安全回路处理。SDK 调用失败时驱动会锁存故障并请求停止，但不应把软件停止当作安全功能。
+  安全回路处理。8892 是无应答通道，命令是否被状态机接受不能由发送返回判断；8893/8894
+  状态流不包含急停、故障码或完整 FSM。状态流超时/断开或 8892 发送失败等软件可见故障会
+  锁存故障并请求停止，但不应把软件停止当作安全功能。
 - 停止或关闭控制时不要立即重启硬件组件。若日志提示去使能未完成，应把机械臂按仍处于使能
   状态处理，先支撑或隔离机械臂，再按现场安全流程检查状态并在上位机或示教器上处理。
 - 随包 OCS2 配置关闭了 `check_collision_before_command`，在线自碰撞检查未启用；运行前
@@ -226,16 +235,18 @@ ros2 control set_hardware_component_state HY7_System inactive
 
 ### 7. 常见问题
 
-#### 7.1 启动时报 `StartServo rc=20018`
+#### 7.1 激活时报 `StartServo FSM timeout` 或状态流未就绪
 
-`20018` 的官方含义是“机器人当前状态下禁止执行此命令”。HY7 必须先进入 `Standby(33)`
-才能启动 ServoJ；如果日志出现 `StartServo rejected in FSM=...`，按日志中的 FSM 检查：
+8892 的 `StartServo` 没有应答，插件发送启动和保持命令后通过 10003 读取每只手臂的 FSM，
+确认是否进入 ServoJ FSM 25；同时要求 8893/8894 状态流在 3 s 内收到有效数据。失败时日志
+会给出 FSM 或端口错误信息。请检查：
 
 - 是否有急停、安全防护、安全 IO、碰撞或其它报警；
 - 控制器是否仍在 `Enabling(23)`、`Stopping(27)` 等过渡状态；
-- 双臂是否共享同一个状态机，另一只手臂是否已经处于不允许运动的状态。
+- 双臂是否共享同一个状态机，另一只手臂是否已经处于不允许运动的状态；
+- 8892、8893、8894 是否被其他程序占用，网络和控制器端口是否可达。
 
-插件会在激活时等待 `Standby(33)`；若仍看到该错误，说明状态在启动前或等待期间发生了
+插件会在激活时等待 `Standby(33)`；若仍看到失败，说明状态在启动前或等待期间发生了
 变化，需要先解除原因，再按现场流程复位后重新启动。不要反复下发运动命令。
 
 #### 7.2 激活一直等待，最后出现 `GrpEnable did not reach Standby(33)`
@@ -294,8 +305,9 @@ HY7 Xacro 要求 `type` 为 `dual`、`left`、`right` 或 `none`，`variant` 只
 
 #### 7.7 运行中修改频率不生效，或反馈位置超出范围
 
-ServoJ 周期在激活时由 `info_.rw_rate` 固定，修改 YAML 频率后需要重启。反馈位置超出控制柜
-范围时驱动仍会发布有限的实测值，不会裁切反馈；需要检查模型、单位、控制柜配置和初始位姿。
+高速读写的节奏由 `controller_manager.update_rate` 决定，修改 YAML 频率后需要重启硬件组件。
+反馈位置超出控制柜范围时驱动仍会发布有限的实测值，不会裁切反馈；需要检查模型、单位、控制柜
+配置和初始位姿。
 
 ---
 
@@ -308,16 +320,18 @@ ServoJ 周期在激活时由 `info_.rw_rate` 固定，修改 YAML 频率后需�
 ```mermaid
 flowchart LR
   CMD["ocs2_arm_controller update()<br/>写 position command"] --> W["write()"]
-  W -->|"PushServoJ_nJ"| SDK["HY7 控制柜 / HRIF"]
-  SDK -->|"ReadActJointPos_nJ / ReadActJointVel_nJ"| R["read()"]
+  W -->|"PushServoJ / 8892"| CPS["HY7 控制柜"]
+  CPS -->|"8893 / 8894 状态流"| STREAM["状态读取线程"]
+  STREAM --> R["read()"]
   R --> CTRL["控制器 / joint_state_broadcaster"]
-  FSM["生命周期：GrpEnable / GrpStop / GrpDisable<br/>ReadCurFSMFromCPS"] --> SDK
+  FSM["10003 生命周期与设置<br/>GrpEnable / GrpStop / GrpDisable / FSM"] --> CPS
 ```
 
 主要文件：
 
 ```text
 include/huayan_ros2_control/
+  constants.hpp                 # 端口、状态帧布局、ServoJ 启动参数等常量
   huayan_hardware.h             # ros2_control 适配层：生命周期 override 和 commander_ 成员
   command.h                     # HY7CommanderRos2（状态、helper、SDK 封装）与 Fsm 定义
 src/
@@ -337,16 +351,19 @@ CMakeLists.txt
 - `HuayanHardware` 继承 `hardware_interface::SystemInterface`，在 `on_init` 解析 `<hardware>`
   参数和关节接口，在 `on_configure`/`on_activate` 编排启动准备、使能和 ServoJ，在
   `read()`/`write()` 处理周期 IO。
-- `HY7CommanderRos2` 持有全部机器人状态，封装唯一的 BoxID 0 HRIF 连接、型号/范围/反馈读取、
-  使能/去使能、FSM 轮询、`StartServo`、`PushServoJ_nJ` 和 `GrpStop`。
+- `HY7CommanderRos2` 持有全部机器人状态，封装唯一的 BoxID 0 HRIF 连接（10003）、型号/范围/
+  反馈读取、使能/去使能、FSM 轮询、8892 原始 `StartServo`/`PushServoJ`/`StopServo`、8893/8894
+  状态流读取和 10003 `GrpStop`。
 - 停止、启动复位/上电/初始化、命令裁切、快照、`push` 等 helper 都是 `HY7CommanderRos2`
   的成员，实现在 `command.cpp`；`Fsm` 定义在 `command.h`，状态分类在 `command.cpp`。
   `HuayanHardware` 作为友元访问这些 helper 和状态，自身只保留生命周期逻辑。
-- 本插件不创建后台线程；`read()`/`write()` 在 controller_manager 线程中同步调用 SDK。
-  状态机等待只发生在生命周期回调中：启动准备整体最多 60 s，复位确认最多 10 s，激活和
-  去使能每段状态等待最多 30 s。
-- 插件只使用一个 BoxID 0 连接，不创建第二个控制柜连接，也不在周期中查询 FSM、急停/安全
-  信号或机器人状态接口。
+- 时间关键路径不再调用 10003 SDK：`write()` 只向 8892 发送 ServoJ，`read()` 只从 8893/8894
+  的线程缓存读取最新反馈。每只选中手臂各有一个 8893/8894 状态读取线程和一个 8892 发送连接；
+  10003 仍只保留一个连接，用于生命周期和设置。
+- 10003 状态机等待只发生在生命周期回调中：启动准备整体最多 60 s，复位确认最多 10 s，激活和
+  去使能每段状态等待最多 30 s；ServoJ 启动确认最多 2 s。
+- 周期中不查询 FSM、急停/安全信号或机器人状态接口；8893/8894 只提供位置、速度等运动状态，
+  不包含急停、故障码或完整 FSM。
 
 ### 9. 重要设计说明
 
@@ -377,17 +394,21 @@ CMakeLists.txt
 
 #### 9.3 周期数据流与时序
 
-- `read()`：对配置选中的每只手臂调用 `ReadActJointPos_nJ`；如果导出速度，再调用
-  `ReadActJointVel_nJ`。SDK 返回值换算为弧度并校验有限值后写入状态接口。
-- `write()`：读取命令接口；首帧采用最近一次实测位置作为保持目标；校验有限值并按关节
-  范围裁切；逐臂调用 `PushServoJ_nJ`。
-- 每次写入依赖最近一次成功的读取；读取失败会锁存故障，之后的 `read()`/`write()` 返回
-  ERROR。写入周期非正时进入故障。
-- 左臂命令被拒绝后会抑制右臂命令。没有目标队列、自动重试或后台位置缓存。
-- `read()` 或 `write()` 的 SDK 调用失败会锁存故障并请求停止，之后 `read()`/`write()`
-  返回 ERROR，直到重新激活。
-- 随包 YAML：`controller_manager` 和 `ocs2_arm_controller` 为 100 Hz；MPC 频率双臂 50 Hz、
-  单臂 100 Hz；ServoJ 周期为 10 ms，前瞻时间为 50 ms。修改频率需要重启。
+- `on_configure` 通过 10003 读取型号、关节范围和初始反馈；`on_activate` 建立高速链路后才
+  进入周期模式。
+- `read()`：从 8893/8894 后台线程缓存中取每个选中手臂的最新帧；把位置和速度换算为弧度，
+  校验有限值后写入状态接口。最新帧超过 100 ms 或状态流失败时本次读取失败并锁存故障。
+- 8893/8894 是控制器主动推送的只读 TCP 状态流，客户端连接后不需要发送请求，也不发送确认；
+  状态帧会连续到达，必须持续接收并解析，因此每只选中手臂由专用线程处理。
+- `write()`：读取命令接口；校验有限值并按关节范围裁切；向每只选中手臂的 8892 连接发送原始
+  `PushServoJ` 文本帧。8892 无应答，发送失败才会从发送调用返回错误；控制柜是否接受命令只能
+  由运行状态和启动确认间接判断。
+- 正常周期不调用 10003，不进行逐周期 SDK 读取；没有目标队列、自动重试或状态流自动重连。
+  读取失败或 8892 发送失败会锁存故障、请求停止，之后的 `read()`/`write()` 返回 ERROR，
+  直到重新激活。
+- 随包 YAML：`controller_manager` 和 `ocs2_arm_controller` 为 250 Hz；MPC 频率均为 100 Hz。
+  高速读写节奏跟随 `controller_manager`；8892 启动参数固定为增益 4000、前瞻
+  0.05 s、模式 1。修改频率需要重启硬件组件。
 
 #### 9.4 生命周期与状态机
 
@@ -395,11 +416,11 @@ CMakeLists.txt
 | --- | --- |
 | `on_init` | 解析 `device_ip`、`type`，校验 IPv4、关节数量和接口；不连接设备 |
 | `on_configure` | 缓存接口句柄；建立 HRIF 连接；读取 FSM，按需执行一次复位、重新上电、控制器初始化，直到 `Disabled(24)` 或 `Standby(33)`；校验左右型号 `HY7_L`/`HY7_R`；读取选中臂关节范围；读取一次反馈 |
-| `on_activate` | 检查启动位姿；FSM 为 `Disabled(24)` 时 `GrpEnable(0,0)`，为 `Standby(33)` 时跳过使能；等待 FSM 进入 `Standby(33)`；重新读取反馈；对选中臂 `StartServo`；同步首帧保持命令并下发 |
-| `on_deactivate` | 停止已启动手臂，等待 FSM 回到 `Standby(33)`，`GrpDisable(0,0)`，等待进入 `Disabled(24)` |
+| `on_activate` | 检查启动位姿；FSM 为 `Disabled(24)` 时 `GrpEnable(0,0)`，为 `Standby(33)` 时跳过使能；等待 FSM 进入 `Standby(33)`；打开 8892/8893/8894 并等待状态流；对选中臂通过 8892 启动 ServoJ 并保持，直到每臂确认进入 FSM 25；同步首帧保持命令 |
+| `on_deactivate` | 通过 8892 发送 `StopServo`，关闭高速链路；`GrpStop` 已启动手臂，等待 FSM 回到 `Standby(33)`；`GrpDisable(0,0)`，等待进入 `Disabled(24)` |
 | `on_cleanup` / `on_shutdown` / `on_error` | 先执行关闭流程（停止、等待状态、去使能），再断开 HRIF 连接 |
-| `read()` | 读取选中臂反馈并发布状态；失败则锁存故障 |
-| `write()` | 校验并裁切命令、下发 ServoJ；失败则锁存故障并请求停止 |
+| `read()` | 读取 8893/8894 状态流缓存并发布状态；过期或失败则锁存故障 |
+| `write()` | 校验并裁切命令，通过 8892 下发 ServoJ；发送失败则锁存故障并请求停止 |
 
 启动准备顺序（`on_configure`）：
 
@@ -420,21 +441,25 @@ ReadMaxRange_nJ → 关节范围
 启动位姿检查（原始范围）
 FSM=24：GrpEnable(0,0)；FSM=33：跳过使能
 ReadCurFSMFromCPS 每 20 ms 轮询      最多 30 s，目标 Standby(33)
-读取反馈 → StartServo(id, 1/rw_rate, 0.05)
-等待 10 ms
-重新读取反馈 → 同步全部 position 命令接口
-PushServoJ_nJ 下发首个保持目标
+打开每只选中臂的 8892 连接和 8893/8894 状态流
+等待每只选中臂收到 2 帧有效状态       3 s 超时
+读取状态流位置；8892 发送 StartServo 和首个保持目标
+持续发送保持命令，逐臂查询 FSM         最多 2 s，目标 ServoJ FSM 25
+重新读取状态流位置 → 同步 position 命令接口 → 再发送保持目标
 ```
 
 关闭顺序：
 
 ```text
-stop() → 对每个 started_ 手臂调用 GrpStop
+对已启动手臂通过 8892 发送 StopServo
+等待 20 ms 后关闭 8892 和 8893/8894
+对每个 started_ 手臂调用 10003 GrpStop
 等待共享状态机回到 Standby(33)        若已 Disabled(24) 则跳过
 GrpDisable(0,0)
 等待共享状态机进入 Disabled(24)       最多 30 s
 ```
 
+- `GrpStop` 仍在 10003 上确认；StopServo 没有应答，只作为高速通道的主动停止。
 - 双臂关闭时，左臂 `GrpStop` 已接受而右臂返回 `40102`，状态机处于 `Stopping(27)`；该情况
   由 `SecondStateRejection` 处理，不视为额外失败，最终仍按 FSM 确认去使能。
 - 状态等待超时、`GrpDisable` 被拒绝或 FSM 读取失败会记录当前 FSM 并返回失败；此时不应
@@ -445,10 +470,11 @@ GrpDisable(0,0)
 
 | 类型 | 表现 | 处理 |
 | --- | --- | --- |
-| SDK/网络 | `39500`～`39505` 等返回码 | 检查 IP、端口 10003、网络、连接状态和 SDK 版本；不会据此判断机器人是否有告警 |
+| SDK/网络 | `39500`～`39505` 等返回码 | 10003 生命周期/设置调用失败；检查 IP、10003、网络、连接状态和 SDK 版本；不会据此判断机器人是否有告警 |
 | 命令状态拒绝 | `20018`、`40102` 等 | 表示当前 FSM 不允许执行该命令；读取 FSM，确认并切换到允许的状态 |
 | 未使能 | `20020` | 确认控制器已经使能并进入 `Standby(33)` |
-| 周期 SDK 失败 | 反馈读取或 `PushServoJ_nJ` 失败 | 锁存故障、请求停止；`read()`/`write()` 返回 ERROR |
+| 周期高速链路失败 | 8893/8894 状态流过期或断开；8892 发送失败 | 锁存故障、请求停止；`read()`/`write()` 返回 ERROR |
+| ServoJ 启动无应答 | 8892 `StartServo` 未使选中臂进入 FSM 25 | 2 s 超时后关闭流程；读取 FSM 和状态流日志排查 |
 | 状态机等待失败 | FSM 超时或读取失败 | 记录当前 FSM，关闭流程失败；需要现场处理后重新激活 |
 | 启动恢复 | FSM=5/10/12/17/21/22/40/52 | 急停/安全光幕信号已恢复时尝试一次 `GrpReset`，等待离开错误状态；不重复尝试 |
 | 启动上电/初始化 | FSM=2/7/14 | 安全信号已恢复时调用 `Connect2Box`/`Electrify`/`Connect2Controller`，轮询到 `Disabled(24)` 或 `Standby(33)` |
@@ -461,9 +487,9 @@ GrpDisable(0,0)
 
 #### 9.6 安全边界与访问要求
 
-- 运行中驱动只请求 `GrpStop` 和 `GrpDisable`；启动准备阶段在急停/安全信号已恢复的前提下，
-  可能调用 `GrpReset`、`Connect2Box`、`Electrify`、`Connect2Controller`。不修改速度倍率，
-  不释放抱闸，不做自动重启。
+- 运行中驱动会通过 8892 发送 ServoJ，关闭时发送 `StopServo` 并在 10003 上请求 `GrpStop`
+  和 `GrpDisable`；启动准备阶段在急停/安全信号已恢复的前提下，可能调用 `GrpReset`、
+  `Connect2Box`、`Electrify`、`Connect2Controller`。不修改速度倍率，不释放抱闸，不做自动重启。
 - 启动自动动作会真实改变控制器供电和机器人状态，启动前必须确认工作空间无人并保持急停
   可用；驱动不会替代现场安全确认。
 - 去使能流程会等待 FSM 进入 `Disabled(24)`，但这只是软件侧状态确认，不能证明物理抱闸已经
@@ -479,7 +505,7 @@ GrpDisable(0,0)
 
 | 插件参数 | 来源 | Xacro 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `device_ip` | launch `hardware_device_ip` → Xacro `device_ip` | `192.168.0.10` | 控制器 IPv4 地址，必填。必须是明确的单播地址；0 地址、组播地址和广播地址会被拒绝。端口固定为 10003 |
+| `device_ip` | launch `hardware_device_ip` → Xacro `device_ip` | `192.168.0.10` | 控制器 IPv4 地址，必填。必须是明确的单播地址；0 地址、组播地址和广播地址会被拒绝。控制端口固定为 10003，高速端口固定为 8892/8893/8894 |
 | `type` | launch `type` → Xacro 拓扑 → `arm_config` | `dual` | 插件控制拓扑：`dual`、`left`、`right`。`type` 同时影响机器人描述 |
 
 插件没有暴露其他 `<hardware>` 参数，也没有动态 ROS 参数。
@@ -501,27 +527,41 @@ GrpDisable(0,0)
 
 | 配置 | 随包 YAML | 说明 |
 | --- | --- | --- |
-| `controller_manager.update_rate` | 100 Hz | 硬件 `read`/`write` 周期；决定 ServoJ 周期 |
-| `ocs2_arm_controller.update_rate` | 100 Hz | 控制器读取和发送命令的频率 |
-| `ocs2_arm_controller.mpc_frequency` | 双臂 50 Hz；单臂 100 Hz | MPC 频率，位于 `ros2_controllers.yaml` / `single.yaml` |
+| `controller_manager.update_rate` | 250 Hz | 硬件 `read`/`write` 周期，也是 8892 下发和 8893/8894 取反馈的节奏 |
+| `ocs2_arm_controller.update_rate` | 250 Hz | 控制器读取和发送命令的频率 |
+| `ocs2_arm_controller.mpc_frequency` | 100 Hz | MPC 频率，双臂和单臂配置中均为 100 Hz |
 
-插件从 `info_.rw_rate` 读取硬件频率（也就是 `controller_manager.update_rate`），初始化时把
-ServoJ 周期设为 `1 / rw_rate`。修改频率后需要重启，不能只切换控制器参数。
+插件不再向控制柜传 ServoJ 周期；8892 的启动参数由 `constants.hpp` 中的增益、前瞻时间和模式
+固定。高速写周期等于 controller_manager 调用 `write()` 的周期。修改频率后需要重启硬件组件，
+不能只切换控制器参数。
 
 #### 10.4 内部常量与固定值
 
 | 项目 | 值 | 说明 |
 | --- | --- | --- |
-| 控制柜端口 | `10003` | 固定 TCP 端口 |
-| BoxID | `0` | 只使用一个 BoxID 0 连接 |
+| 主控制/设置端口 | `10003` | HRIF/CPS SDK 连接：连接、FSM、使能、范围读取和停止设置 |
+| ServoJ 写入端口 | `8892` | 每只选中手臂一条 TCP 连接；无应答 |
+| 状态读取端口 | `8893`（左）/`8894`（右） | 每只选中手臂一条 TCP 连接，持续推送高速状态 |
+| BoxID | `0` | HRIF SDK 只使用一个 BoxID 0 连接 |
 | 命令范围边距 | `3°`（`3 * π / 180 rad`） | 每个关节的指令上下限在控制柜返回范围两端各向内收缩 3° |
-| ServoJ 前瞻时间 | `0.05 s` | `StartServo` 的 lookahead 参数 |
-| `StartServo` 后等待 | `10 ms` | 随后重新采样并同步保持命令 |
+| ServoJ 启动参数 | 增益 `4000`、前瞻 `0.05 s`、模式 `1` | 写入 8892 的 `StartServo` 命令；不再传入 ServoJ 周期 |
+| ServoJ 指令格式 | 7 个关节角度 + 3 个 0 填充 | 写入 8892 的 `PushServoJ` 每帧按 10 轴组织 |
+| 状态帧格式 | 16 字节帧头 + 1744 字节数据区 | 兼容 1732 字节旧版数据区；位置偏移 400、速度偏移 480 字节 |
+| 状态反馈过期 | `100 ms` | 最新有效帧超过该时间即判定状态流失效 |
+| 状态流启动条件 | 3 s 内至少收到 2 帧有效数据 | 每只选中手臂分别确认；10003 不参与周期状态读取 |
+| ServoJ 启动确认 | 最多 2 s，每 10 ms 查询 FSM 并发送保持命令 | 每只选中手臂需确认 FSM 25（ServoJ） |
+| `StopServo` 后等待 | `20 ms` | 随后关闭 8892 和 8893/8894，再走 10003 停止/去使能 |
+| 高速连接超时 | 2 s | 8892/8893/8894 建立 TCP 连接的超时 |
 | 启动准备总等待 | 最多 `60 s`，轮询 `20 ms` | 从读取 FSM 到进入 `Disabled(24)` 或 `Standby(33)` |
 | 复位确认等待 | 最多 `10 s`，轮询 `20 ms` | 复位只尝试一次 |
 | 启动自动动作 | `GrpReset` / `Connect2Box` / `Electrify` / `Connect2Controller` | 执行前读取急停/安全光幕信号 |
 | Standby/Disabled 等待 | 每项最多 `30 s`，轮询 `20 ms` | 生命周期状态机等待上限 |
 | 支持的平台 | Linux x86_64 | CMake 配置阶段检查；其他平台直接报错 |
+
+以上端口、状态帧布局、ServoJ 启动参数、反馈过期时间和连接/启动等待常量集中定义在
+`include/huayan_ros2_control/constants.hpp`，文件中带有中文注释；修改时需同步更新本表。
+表中的“旧版”仅指 8893/8894 状态流的历史帧布局（缺少 nFtState、数据区 1732 字节），
+不表示支持只用 10003 端口的旧控制方式；当前插件没有 10003 周期读写的回退路径。
 
 #### 10.5 SDK 与 CMake 参数
 
@@ -577,12 +617,15 @@ ros2 control list_hardware_interfaces
 并确认没有其他程序占用控制柜。
 
 1. 先确认上位机或示教器显示控制器处于允许使能的状态，IP 和型号正确。
-2. 以双臂 `hardware:=real` 启动，确认没有 `StartServo`、`GrpEnable`、`GrpDisable` 失败日志；
-   控制器 FSM 进入 `Standby(33)`。
-3. 确认 `/joint_states` 的位置和速度在持续更新，首帧保持稳定，没有明显漂移或抖动。
+2. 以双臂 `hardware:=real` 启动，确认 10003 设置正常、8892/8893/8894 可连接，激活日志中
+   没有 `StartServo FSM timeout`、`state stream`、`GrpEnable` 或 `GrpDisable` 失败；控制器
+   FSM 进入 `ServoJ FSM 25`。
+3. 确认 `/joint_states` 的位置和速度在持续更新，8893/8894 状态流持续到达，首帧保持稳定，
+   没有明显漂移或抖动。
 4. 通过 OCS2 控制器执行小幅 HOLD/运动，确认两臂动作方向和范围正常。
-5. 按 `Ctrl+C` 或让硬件组件进入 `inactive`，确认日志中没有 `disable failed`，并在上位机
-   确认 FSM 进入 `Disabled(24)`（或按现场状态确认已经去使能）。
+5. 按 `Ctrl+C` 或让硬件组件进入 `inactive`，确认 8892 已发送 `StopServo`、高速链路已关闭、
+   日志中没有 `disable failed`，并在上位机确认 FSM 进入 `Disabled(24)`（或按现场状态确认
+   已经去使能）。
 6. 单臂测试时同时确认未被控制的另一只手臂的状态和安全空间，因为使能是共享的。
 7. 任何失败都先记录日志中的 FSM 和返回码，不要跳过现场检查直接重启。
 
@@ -604,16 +647,18 @@ ros2 control list_hardware_interfaces
 - **安全边界不要随意修改**：驱动运行中不自动复位、不急停、不改速度倍率、不释放抱闸；
   只在 `on_configure` 启动准备阶段、急停/安全光幕信号已恢复时尝试一次复位和按需上电、
   初始化。改变这些流程前必须评估现场风险，并同步更新 README、Xacro 和测试清单。
-- **周期路径保持简单**：`read()`/`write()` 在 controller_manager 线程同步调用 SDK，不要
-  在其中加入状态机轮询、额外阻塞、动态内存分配或长时间等待。FSM 轮询只在生命周期回调中
-  进行；启动准备整体最多 60 s、复位确认 10 s，激活和去使能每段 30 s，轮询间隔 20 ms。
-- **只使用一个连接**：插件只保持 BoxID 0 的单连接；不要增加第二个连接或后台状态线程。
-  驱动不提供进程互斥，现场必须保证只有一个控制进程。生命周期关闭路径会先停用再断开。
+- **周期路径保持简单**：`read()`/`write()` 不再同步调用 10003 SDK；`write()` 只发送 8892
+  ServoJ，`read()` 只读取 8893/8894 线程缓存。不要在其中加入状态机轮询、额外阻塞、动态内存
+  分配或长时间等待。FSM 轮询只在生命周期回调和 ServoJ 启动确认中进行；状态读取线程只做
+  TCP 接收、解析和最新值缓存。
+- **端口职责固定**：10003 只用于连接、状态机、使能/去使能和设置；8892 每只选中手臂一条
+  连接；8893/8894 每只选中手臂一个只读状态流。不要在周期中增加第二条 10003 连接，也不要
+  改写高速协议常量。驱动不提供进程互斥，现场必须保证只有一个控制进程。
 - **状态机是共享的**：双臂和单臂都操作同一个控制器 FSM。任何运动命令前都必须确认
   `Standby(33)`；停止后必须等待回到 `Standby(33)`，去使能后等待 `Disabled(24)`，不要把
   `GrpEnable`、`GrpStop` 或 `GrpDisable` 的成功返回误当成状态已经到位。
-- **单位换算保持单一入口**：SDK 的关节位置/范围使用度，驱动统一用它转换为弧度；不要在
-  `read`/`write` 中再引入第二套换算。
+- **单位换算保持单一入口**：10003 SDK 的关节范围和 8893/8894 状态帧都使用度；读取层统一
+  换算为弧度，写 ServoJ 时再统一换算为度。不要在 `read`/`write` 中引入第二套换算。
 - **范围裁切按控制柜值**：`ReadMaxRange_nJ` 是唯一的范围来源；每个关节的指令边界在原始
   范围两端各收缩 3°（常量 `kCommandLimitMargin`），需与文档、模型和测试保持一致。驱动
   不实现速度/加速度/加加速度限制。
@@ -625,8 +670,9 @@ ros2 control list_hardware_interfaces
   不要把 `GrpEnable`、`GrpStop`、`GrpDisable` 或 `GrpReset` 的成功返回当成状态到位。
 - **日志只保留有诊断价值的信息**：成功路径不要打印 INFO，命令裁剪告警使用节流；失败日志
   应包含 SDK 返回码、操作名和 FSM。不要在实时周期打印未节流的日志。
-- **参数和默认值三处同步**：修改 `<hardware>` 参数、launch/Xacro 映射或 YAML 频率时，同步
-  更新 `hy7_description` 的 Xacro、控制器 YAML 和本文档的参数表。
+- **常量和参数同步**：端口、状态帧布局、ServoJ 启动参数和时序常量统一定义在
+  `constants.hpp`；修改后同步更新本文档的参数表。修改 `<hardware>` 参数、launch/Xacro 映射
+  或 YAML 频率时，同步更新 `hy7_description` 的 Xacro、控制器 YAML 和本文档。
 - **SDK 更新要成套**：替换 `HR_Pro.h`、Linux 运行库、`SHA256SUMS`、`external/README.md`
   和 CMake 检查要保持同一发布件版本；当前仅构建 Linux x86_64。
 - **没有离线单测**：当前依赖编译、Xacro 展开、插件加载和真机检查。修改生命周期、状态机或
@@ -642,21 +688,22 @@ ros2 control list_hardware_interfaces
   机器人运动等状态时会拒绝启动。启动准备最多阻塞 60 s。
 - 单臂模式仍需要控制柜两侧型号可读并共享使能，不能只让控制柜给单臂上电；实际使能范围由
   控制柜决定。
-- 周期中不监控急停、安全 IO、碰撞或其他报警；只在启动准备、SDK 调用失败、激活等待和关闭
-  流程中读取 FSM 或安全信息。SDK 未失败时，安全事件可能不会立刻反映到驱动状态。
+- 周期中不监控急停、安全 IO、碰撞或其他报警；8893/8894 状态流不包含这些信息，也不能
+  替代 10003 的 FSM/安全查询。安全事件可能不会立刻反映到驱动状态。
 - 不去使能确认物理抱闸；FSM 进入 `Disabled(24)` 只是控制柜状态确认，不能替代现场检查。
   去使能失败时机械臂可能仍处于使能状态。
 - 不实现轨迹插值、速度/加速度/加加速度限制、跟踪误差保护或在线自碰撞检查。命令只在发送前
   按位置范围裁切；上层必须自行保证速度和轨迹安全。
-- 每次 `read`/`write` 同步调用 SDK，没有硬实时保证。ServoJ 带负载时序、看门狗行为和
-  物理抱闸状态仍未完成独立验证。
-- 运行中没有目标队列、自动重试或故障自动恢复；启动阶段只做一次有条件的复位/上电/初始化，
-  SDK 失败仍会锁存故障并需要重新激活。
+- 周期读取使用 8893/8894 线程缓存，写入使用 8892 无应答套接字，没有硬实时保证；8892
+  指令被控制柜状态机接受与否不能逐条确认。状态流默认约 250 Hz，最新帧超过 100 ms 会判定
+  失效。ServoJ 带负载时序、看门狗行为和物理抱闸状态仍未完成独立验证。
+- 运行中没有目标队列、自动重试或高速链路自动重连；启动阶段只做一次有条件的复位/上电/
+  初始化，高速链路失败仍会锁存故障并需要重新激活。
 - FSM 等待超时硬编码为启动准备 60 s、复位确认 10 s、激活和去使能每段 30 s；控制柜启动
   较慢或现场状态切换较慢时可能不足。
 - 启动自动复位/上电只能检查急停/安全光幕信号，无法确认现场人员、障碍物或维护状态；
   启动前必须由现场确认安全。
-- 没有假 SDK 或离线单元测试，验证依赖编译、Xacro 展开、插件加载和真机检查。
+- 当前仓库没有随包自动化单元测试；验证依赖编译、Xacro 展开、插件加载和真机检查。
 
 ## 许可证
 

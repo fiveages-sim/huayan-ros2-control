@@ -3,18 +3,22 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <hardware_interface/system_interface.hpp>
 #include <rclcpp/clock.hpp>
 #include <rclcpp/logger.hpp>
 
+#include "huayan_ros2_control/constants.hpp"
+
 namespace huayan_ros2_control
 {
 class HuayanHardware;
-using JointArray = std::array<double, 7>;
+using JointArray = std::array<double, constants::kJointCount>;
 
 struct ArmFeedback
 {
@@ -69,8 +73,20 @@ private:
     double q = 0;
   };
   enum class StopResult {Accepted, SecondStateRejection, Failed};
-  using Feedback = std::array<ArmFeedback, 2>;  // Indexed by cabinet arm ID.
-  using Targets = std::array<JointArray, 2>;   // Indexed by configured arm order.
+  using Feedback = std::array<ArmFeedback, constants::kArmCount>;  // Indexed by cabinet arm ID.
+  using Targets = std::array<JointArray, constants::kArmCount>;   // Indexed by configured arm order.
+
+  struct StateChannel
+  {
+    int fd = -1;
+    std::thread thread;
+    std::atomic<bool> stop {false};
+    std::atomic<bool> failed {false};
+    std::mutex mutex;
+    ArmFeedback feedback {};
+    std::chrono::steady_clock::time_point received {};
+    std::uint64_t sequence = 0;
+  };
 
   bool open();
   bool disconnect();
@@ -79,7 +95,16 @@ private:
   bool checkModel(unsigned id);
   bool readJointRange(unsigned id, JointArray & lower, JointArray & upper);
   bool readJoints(unsigned id, ArmFeedback & feedback, bool read_velocity);
+  bool readStreamJoints(unsigned id, ArmFeedback & feedback, bool read_velocity);
+  bool openStateChannel(unsigned id);
+  bool openServoChannel(unsigned id);
+  bool openHighSpeed();
+  bool waitForHighSpeedFeedback();
+  void stopHighSpeed();
+  void closeHighSpeed();
+  void stateLoop(unsigned id);
   bool readFsm(int & fsm);
+  bool readFsmFor(unsigned id, int & fsm);
   bool waitForFsm(int target, std::chrono::milliseconds timeout, int & fsm);
   bool enableOnce();
   bool finishEnable();
@@ -90,7 +115,8 @@ private:
   bool snapshot();
   bool collectTargets(Targets & target, bool first);
   bool push(bool first);
-  bool startServo(unsigned id, double cycle_s);
+  bool startServo(unsigned id);
+  bool waitForServoStart();
   bool servoJ(unsigned id, const JointArray & target);
   StopResult stop();
   StopResult requestStops();
@@ -114,7 +140,9 @@ private:
   std::atomic<bool> fault_ {false};
   std::atomic<bool> active_ {false};
   bool export_velocity_ = true;
-  std::chrono::duration<double> cycle_ {};
-  std::array<bool, 2> started_ {};
+  bool high_speed_open_ = false;
+  std::array<StateChannel, constants::kArmCount> state_channels_;
+  std::array<bool, constants::kArmCount> started_ {};
+  std::array<int, constants::kArmCount> servo_fds_ {};
 };
 }  // namespace huayan_ros2_control
