@@ -75,5 +75,5 @@ inline constexpr std::chrono::milliseconds kServoStopSettle {20};
 // 角度转弧度的换算系数。
 inline constexpr double kDegToRad = 3.141592653589793 / 180.0;
 // 指令范围在控制柜原始范围两端各向内收缩 3 度。
-inline constexpr double kCommandLimitMargin = 3.0 * kDegToRad;
+inline constexpr double kCommandLimitMargin = 0.0 * kDegToRad;
 }  // namespace huayan_ros2_control::constants
