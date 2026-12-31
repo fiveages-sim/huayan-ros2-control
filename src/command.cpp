@@ -1,4 +1,4 @@
-#include "huayan_ros2_control/command.h"
+#include "huayan_ros2_control/command.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,15 +16,12 @@
 #include <rclcpp/logging.hpp>
 #include <rclcpp/utilities.hpp>
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "HR_Pro.h"
+#include "huayan_ros2_control/tcp_socket.hpp"
 
 namespace huayan_ros2_control
 {
@@ -91,91 +88,6 @@ double readLeDouble(const std::uint8_t * data)
   return value;
 }
 
-bool setNonBlocking(int fd)
-{
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-
-int connectTcp(const std::string & host, std::uint16_t port, std::chrono::milliseconds timeout)
-{
-  const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {return -1;}
-  const int one = 1;
-  (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-    const int saved = errno;
-    ::close(fd);
-    errno = saved;
-    return -1;
-  }
-  sockaddr_in address {};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(port);
-  if (::inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1) {
-    ::close(fd);
-    errno = EINVAL;
-    return -1;
-  }
-  int result = ::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address));
-  if (result != 0 && errno != EINPROGRESS && errno != EINTR) {
-    const int saved = errno;
-    ::close(fd);
-    errno = saved;
-    return -1;
-  }
-  if (result != 0) {
-    pollfd pfd {fd, POLLOUT, 0};
-    int polled = 0;
-    do {
-      polled = ::poll(&pfd, 1, static_cast<int>(timeout.count()));
-    } while (polled < 0 && errno == EINTR);
-    if (polled <= 0) {
-      const int saved = polled == 0 ? ETIMEDOUT : errno;
-      ::close(fd);
-      errno = saved;
-      return -1;
-    }
-    int socket_error = 0;
-    socklen_t length = sizeof(socket_error);
-    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &length) != 0) {
-      const int saved = errno;
-      ::close(fd);
-      errno = saved;
-      return -1;
-    }
-    if (socket_error != 0) {
-      ::close(fd);
-      errno = socket_error;
-      return -1;
-    }
-  }
-  if (::fcntl(fd, F_SETFL, flags) < 0) {
-    const int saved = errno;
-    ::close(fd);
-    errno = saved;
-    return -1;
-  }
-  return fd;
-}
-
-bool sendAll(int fd, const std::string & data)
-{
-  std::size_t sent = 0;
-  while (sent < data.size()) {
-    const ssize_t count = ::send(
-      fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
-    if (count > 0) {
-      sent += static_cast<std::size_t>(count);
-      continue;
-    }
-    if (count < 0 && errno == EINTR) {continue;}
-    return false;
-  }
-  return true;
-}
-
 std::string startServoCommand(unsigned id)
 {
   std::ostringstream stream;
@@ -203,31 +115,31 @@ std::string stopServoCommand(unsigned id)
 }
 }  // namespace
 
-HY7CommanderRos2::HY7CommanderRos2()
+Hy7Commander::Hy7Commander()
 : logger_(rclcpp::get_logger("HY7_System"))
 {
   servo_fds_.fill(-1);
 }
 
-HY7CommanderRos2::~HY7CommanderRos2()
+Hy7Commander::~Hy7Commander()
 {
   closeSession();
 }
 
-bool HY7CommanderRos2::check(const char * operation, int code)
+bool Hy7Commander::check(const char * operation, int code)
 {
   operation_ = operation;
   error_ = code;
   return code == 0;
 }
 
-bool HY7CommanderRos2::open()
+bool Hy7Commander::open()
 {
   connected_ = check("Connect", HRIF_Connect(constants::kBoxId, device_ip_.c_str(), constants::kControlPort));
   return connected_;
 }
 
-bool HY7CommanderRos2::disconnect()
+bool Hy7Commander::disconnect()
 {
   if (!connected_) {return true;}
   if (!check("DisConnect", HRIF_DisConnect(constants::kBoxId))) {return false;}
@@ -235,20 +147,20 @@ bool HY7CommanderRos2::disconnect()
   return true;
 }
 
-bool HY7CommanderRos2::reportError(unsigned id)
+bool Hy7Commander::reportError(unsigned id)
 {
   RCLCPP_ERROR(logger_, "HY7 arm=%u %s rc=%d", id, operation_, error_);
   return false;
 }
 
-bool HY7CommanderRos2::checkModel(unsigned id)
+bool Hy7Commander::checkModel(unsigned id)
 {
   std::string name;
   return check("ReadRobotModelRbt", HRIF_ReadRobotModelRbt(constants::kBoxId, id, name)) &&
          (name == (id ? "HY7_R" : "HY7_L") || check("unexpected HY7 model", -1));
 }
 
-bool HY7CommanderRos2::readJointRange(
+bool Hy7Commander::readJointRange(
   unsigned id, JointArray & lower, JointArray & upper)
 {
   std::vector<double> hi, lo, tcp_hi, tcp_lo;
@@ -264,7 +176,7 @@ bool HY7CommanderRos2::readJointRange(
   return true;
 }
 
-bool HY7CommanderRos2::readJoints(unsigned id, ArmFeedback & feedback, bool read_velocity)
+bool Hy7Commander::readJoints(unsigned id, ArmFeedback & feedback, bool read_velocity)
 {
   auto q = emptySample(), v = emptySample();
   if (!check("ReadActJointPos", HRIF_ReadActJointPos_nJ(constants::kBoxId, id, q)) ||
@@ -279,7 +191,7 @@ bool HY7CommanderRos2::readJoints(unsigned id, ArmFeedback & feedback, bool read
   return true;
 }
 
-bool HY7CommanderRos2::readStreamJoints(
+bool Hy7Commander::readStreamJoints(
   unsigned id, ArmFeedback & feedback, bool read_velocity)
 {
   if (!high_speed_open_) {return check("state stream not open", -1);}
@@ -309,7 +221,7 @@ bool HY7CommanderRos2::readStreamJoints(
   return true;
 }
 
-bool HY7CommanderRos2::openStateChannel(unsigned id)
+bool Hy7Commander::openStateChannel(unsigned id)
 {
   auto & channel = state_channels_[id];
   const int fd = connectTcp(
@@ -337,7 +249,7 @@ bool HY7CommanderRos2::openStateChannel(unsigned id)
   }
   channel.fd = fd;
   try {
-    channel.thread = std::thread(&HY7CommanderRos2::stateLoop, this, id);
+    channel.thread = std::thread(&Hy7Commander::stateLoop, this, id);
   } catch (const std::exception & ex) {
     RCLCPP_ERROR(logger_, "HY7 arm=%u state thread failed: %s", id, ex.what());
     ::close(fd);
@@ -347,7 +259,7 @@ bool HY7CommanderRos2::openStateChannel(unsigned id)
   return true;
 }
 
-void HY7CommanderRos2::stateLoop(unsigned id)
+void Hy7Commander::stateLoop(unsigned id)
 {
   auto & channel = state_channels_[id];
   std::vector<std::uint8_t> buffer;
@@ -447,7 +359,7 @@ void HY7CommanderRos2::stateLoop(unsigned id)
   }
 }
 
-bool HY7CommanderRos2::openServoChannel(unsigned id)
+bool Hy7Commander::openServoChannel(unsigned id)
 {
   const int fd = connectTcp(device_ip_, constants::kServoPort, constants::kConnectTimeout);
   if (fd < 0) {
@@ -460,7 +372,7 @@ bool HY7CommanderRos2::openServoChannel(unsigned id)
   return true;
 }
 
-bool HY7CommanderRos2::waitForHighSpeedFeedback()
+bool Hy7Commander::waitForHighSpeedFeedback()
 {
   const auto deadline = std::chrono::steady_clock::now() + constants::kStateStartupTimeout;
   for (;;) {
@@ -483,7 +395,7 @@ bool HY7CommanderRos2::waitForHighSpeedFeedback()
   }
 }
 
-bool HY7CommanderRos2::openHighSpeed()
+bool Hy7Commander::openHighSpeed()
 {
   closeHighSpeed();
   for (const auto id : arms_) {
@@ -497,7 +409,7 @@ bool HY7CommanderRos2::openHighSpeed()
   return true;
 }
 
-void HY7CommanderRos2::closeHighSpeed()
+void Hy7Commander::closeHighSpeed()
 {
   for (auto & channel : state_channels_) {
     channel.stop = true;
@@ -527,7 +439,7 @@ void HY7CommanderRos2::closeHighSpeed()
   high_speed_open_ = false;
 }
 
-void HY7CommanderRos2::stopHighSpeed()
+void Hy7Commander::stopHighSpeed()
 {
   bool sent = false;
   for (size_t i = 0; i < constants::kArmCount; ++i) {
@@ -542,7 +454,7 @@ void HY7CommanderRos2::stopHighSpeed()
   closeHighSpeed();
 }
 
-bool HY7CommanderRos2::enableOnce()
+bool Hy7Commander::enableOnce()
 {
   if (!connected_) {return check("enable not permitted", -1);}
   disable_failed_ = false;
@@ -560,7 +472,7 @@ bool HY7CommanderRos2::enableOnce()
   return accepted;
 }
 
-bool HY7CommanderRos2::finishEnable()
+bool Hy7Commander::finishEnable()
 {
   if (!disable_pending_) {return !disable_failed_;}
   int fsm = -1;
@@ -590,19 +502,19 @@ bool HY7CommanderRos2::finishEnable()
   return true;
 }
 
-bool HY7CommanderRos2::readFsmFor(unsigned id, int & fsm)
+bool Hy7Commander::readFsmFor(unsigned id, int & fsm)
 {
   const bool ok = check("ReadCurFSMFromCPS", HRIF_ReadCurFSMFromCPS(constants::kBoxId, id, fsm));
   if (ok) {last_fsm_ = fsm;}
   return ok;
 }
 
-bool HY7CommanderRos2::readFsm(int & fsm)
+bool Hy7Commander::readFsm(int & fsm)
 {
   return readFsmFor(0, fsm);
 }
 
-bool HY7CommanderRos2::waitForFsm(int target, std::chrono::milliseconds timeout, int & fsm)
+bool Hy7Commander::waitForFsm(int target, std::chrono::milliseconds timeout, int & fsm)
 {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   for (;;) {
@@ -613,7 +525,7 @@ bool HY7CommanderRos2::waitForFsm(int target, std::chrono::milliseconds timeout,
   }
 }
 
-bool HY7CommanderRos2::startServo(unsigned id)
+bool Hy7Commander::startServo(unsigned id)
 {
   if (servo_fds_[id] < 0) {return check("StartServo port not open", -1);}
   if (!sendAll(servo_fds_[id], startServoCommand(id))) {
@@ -626,7 +538,7 @@ bool HY7CommanderRos2::startServo(unsigned id)
   return true;
 }
 
-bool HY7CommanderRos2::servoJ(unsigned id, const JointArray & target)
+bool Hy7Commander::servoJ(unsigned id, const JointArray & target)
 {
   if (servo_fds_[id] < 0) {return check("PushServoJ port not open", -1);}
   if (!sendAll(servo_fds_[id], pushServoJCommand(id, target))) {
@@ -639,7 +551,7 @@ bool HY7CommanderRos2::servoJ(unsigned id, const JointArray & target)
   return true;
 }
 
-bool HY7CommanderRos2::waitForServoStart()
+bool Hy7Commander::waitForServoStart()
 {
   const auto deadline = std::chrono::steady_clock::now() + constants::kServoStartTimeout;
   for (;;) {
@@ -660,19 +572,50 @@ bool HY7CommanderRos2::waitForServoStart()
   }
 }
 
-HY7CommanderRos2::StopResult HY7CommanderRos2::stop()
+bool Hy7Commander::startImpedance()
+{
+  if (arm_control_config_.mode == ArmControlMode::Position) {return true;}
+  std::array<JointArray, constants::kArmCount> current {};
+  for (const auto id : arms_) {current[id] = feedback_[id].position;}
+  std::string error;
+  if (!impedance_.start(
+      device_ip_, constants::kControlPort, arm_control_config_, arms_, current, error))
+  {
+    RCLCPP_ERROR(logger_, "HY7 impedance start failed: %s", error.c_str());
+    return false;
+  }
+  for (const auto id : arms_) {
+    RCLCPP_INFO(logger_, "HY7 arm=%u arm_ctrl_mode=%s app=%d started", id,
+      armControlModeName(arm_control_config_.mode), arm_control_config_.application);
+  }
+  return true;
+}
+
+bool Hy7Commander::stopImpedance()
+{
+  std::string error;
+  if (!impedance_.stop(error)) {
+    RCLCPP_ERROR(logger_, "HY7 impedance stop failed: %s", error.c_str());
+    return false;
+  }
+  return true;
+}
+
+Hy7Commander::StopResult Hy7Commander::stop()
 {
   active_ = false;
   StopResult result;
   {
     std::lock_guard lock(primary_mutex_);
+    const bool impedance_ok = stopImpedance();
     stopHighSpeed();
     result = requestStops();
+    if (!impedance_ok) {result = StopResult::Failed;}
   }
   return result;
 }
 
-HY7CommanderRos2::StopResult HY7CommanderRos2::requestStops()
+Hy7Commander::StopResult Hy7Commander::requestStops()
 {
   if (second_stop_pending_) {return StopResult::SecondStateRejection;}
   constexpr int command_prohibited_in_state = 40102;
@@ -696,7 +639,7 @@ HY7CommanderRos2::StopResult HY7CommanderRos2::requestStops()
   return result;
 }
 
-bool HY7CommanderRos2::finishSession()
+bool Hy7Commander::finishSession()
 {
   const auto result = stop();
   if (!disable_pending_) {
@@ -718,7 +661,7 @@ bool HY7CommanderRos2::finishSession()
   return result != StopResult::Failed;
 }
 
-bool HY7CommanderRos2::closeSession()
+bool Hy7Commander::closeSession()
 {
   bool ok = finishSession();
   if (!disconnect()) {return reportError(0);}
@@ -726,14 +669,17 @@ bool HY7CommanderRos2::closeSession()
   return ok;
 }
 
-hardware_interface::return_type HY7CommanderRos2::fail(const char * why)
+hardware_interface::return_type Hy7Commander::fail(const char * why)
 {
-  if (!fault_.exchange(true)) {requestStops();}
+  if (!fault_.exchange(true)) {
+    stopImpedance();
+    requestStops();
+  }
   RCLCPP_ERROR(logger_, "HY7 stopped command output: %s", why);
   return hardware_interface::return_type::ERROR;
 }
 
-bool HY7CommanderRos2::loadJointLimits()
+bool Hy7Commander::loadJointLimits()
 {
   for (size_t i = 0; i < arms_.size(); ++i) {
     JointArray lower {}, upper {};
@@ -745,8 +691,9 @@ bool HY7CommanderRos2::loadJointLimits()
       j.command_lower = lower[k] + constants::kCommandLimitMargin;
       j.command_upper = upper[k] - constants::kCommandLimitMargin;
       if (j.command_lower >= j.command_upper) {
-        RCLCPP_ERROR(logger_, "%s controller range [%g, %g] is too small for a 3 degree command margin",
-          j.pos.c_str(), j.lower, j.upper);
+        RCLCPP_ERROR(logger_,
+          "%s controller range [%g, %g] is too narrow for command margin %g rad",
+          j.pos.c_str(), j.lower, j.upper, constants::kCommandLimitMargin);
         return false;
       }
     }
@@ -754,7 +701,7 @@ bool HY7CommanderRos2::loadJointLimits()
   return true;
 }
 
-bool HY7CommanderRos2::prepareController()
+bool Hy7Commander::prepareController()
 {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
   int fsm = -1;
@@ -834,7 +781,7 @@ bool HY7CommanderRos2::prepareController()
   }
 }
 
-bool HY7CommanderRos2::checkSafetyInputs(int fsm)
+bool Hy7Commander::checkSafetyInputs(int fsm)
 {
   int estop_error = 0, esto = 0, safeguard_error = 0, guard = 0;
   if (!check("ReadEmergencyInfo",
@@ -850,7 +797,7 @@ bool HY7CommanderRos2::checkSafetyInputs(int fsm)
   return true;
 }
 
-bool HY7CommanderRos2::checkStartupPose() const
+bool Hy7Commander::checkStartupPose() const
 {
   for (size_t i = 0; i < joints_.size(); ++i) {
     const auto & j = joints_[i];
@@ -864,7 +811,7 @@ bool HY7CommanderRos2::checkStartupPose() const
   return true;
 }
 
-bool HY7CommanderRos2::snapshot()
+bool Hy7Commander::snapshot()
 {
   if (!connected_ || fault_) {return false;}
   for (auto id : arms_) {
@@ -884,7 +831,7 @@ bool HY7CommanderRos2::snapshot()
   return true;
 }
 
-bool HY7CommanderRos2::push(bool first)
+bool Hy7Commander::push(bool first)
 {
   Targets target {};
   if (!collectTargets(target, first)) {return false;}
@@ -896,7 +843,7 @@ bool HY7CommanderRos2::push(bool first)
   return !fault_;
 }
 
-bool HY7CommanderRos2::collectTargets(Targets & target, bool first)
+bool Hy7Commander::collectTargets(Targets & target, bool first)
 {
   for (size_t n = 0; n < joints_.size(); ++n) {
     auto & j = joints_[n];

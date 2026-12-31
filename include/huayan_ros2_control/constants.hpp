@@ -55,6 +55,8 @@ inline constexpr int kServoCommandDecimals = 6;
 
 // TCP 连接建立超时。
 inline constexpr std::chrono::milliseconds kConnectTimeout {2000};
+// 自封装 10003 文本命令的连接和单条应答超时。
+inline constexpr std::chrono::milliseconds kRawIfTimeout {2000};
 // 激活时等待 8893/8894 状态流就绪的总超时。
 inline constexpr std::chrono::milliseconds kStateStartupTimeout {3000};
 // 状态流启动期间的轮询间隔。
@@ -74,6 +76,11 @@ inline constexpr std::chrono::milliseconds kServoStopSettle {20};
 
 // 角度转弧度的换算系数。
 inline constexpr double kDegToRad = 3.141592653589793 / 180.0;
-// 指令范围在控制柜原始范围两端各向内收缩 3 度。
+// 指令范围在控制柜原始范围两端内缩的边距。当前保留为 0（不内缩），历史上曾设为 3°。
 inline constexpr double kCommandLimitMargin = 0.0 * kDegToRad;
 }  // namespace huayan_ros2_control::constants
+
+namespace huayan_ros2_control
+{
+using JointArray = std::array<double, constants::kJointCount>;
+}  // namespace huayan_ros2_control

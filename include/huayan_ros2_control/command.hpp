@@ -14,11 +14,11 @@
 #include <rclcpp/logger.hpp>
 
 #include "huayan_ros2_control/constants.hpp"
+#include "huayan_ros2_control/impedance.hpp"
 
 namespace huayan_ros2_control
 {
 class HuayanHardware;
-using JointArray = std::array<double, constants::kJointCount>;
 
 struct ArmFeedback
 {
@@ -55,11 +55,11 @@ enum class Fsm : int
   SafeMoveError = 52,
 };
 
-class HY7CommanderRos2
+class Hy7Commander
 {
 public:
-  HY7CommanderRos2();
-  ~HY7CommanderRos2();
+  Hy7Commander();
+  ~Hy7Commander();
   friend class HuayanHardware;
 
 private:
@@ -67,7 +67,7 @@ private:
   {
     std::string pos, vel;
     double lower = 0, upper = 0;  // Controller-reported range, used for startup checks.
-    double command_lower = 0, command_upper = 0;  // Controller range shrunk by 3 degrees per side.
+    double command_lower = 0, command_upper = 0;  // Controller range plus kCommandLimitMargin.
     hardware_interface::StateInterface::SharedPtr position_handle {}, velocity_handle {};
     hardware_interface::CommandInterface::SharedPtr command_handle {};
     double q = 0;
@@ -122,6 +122,8 @@ private:
   StopResult requestStops();
   bool finishSession();
   bool closeSession();
+  bool startImpedance();
+  bool stopImpedance();
   hardware_interface::return_type fail(const char * why);
 
   rclcpp::Logger logger_;
@@ -144,5 +146,7 @@ private:
   std::array<StateChannel, constants::kArmCount> state_channels_;
   std::array<bool, constants::kArmCount> started_ {};
   std::array<int, constants::kArmCount> servo_fds_ {};
+  ArmControlConfig arm_control_config_;
+  ImpedanceClient impedance_;
 };
 }  // namespace huayan_ros2_control

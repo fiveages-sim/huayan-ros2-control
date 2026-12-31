@@ -21,7 +21,12 @@ if(NOT EXISTS "${_huayan_default_lib}")
 endif()
 set(HUAYAN_SDK_LIBRARY "${_huayan_default_lib}")
 
-add_library(${PROJECT_NAME} SHARED src/huayan_hardware.cpp src/command.cpp)
+add_library(${PROJECT_NAME} SHARED
+  src/huayan_hardware.cpp
+  src/command.cpp
+  src/tcp_socket.cpp
+  src/raw_if_client.cpp
+  src/impedance.cpp)
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 target_include_directories(${PROJECT_NAME} PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include/${PROJECT_NAME}>)
 target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra)

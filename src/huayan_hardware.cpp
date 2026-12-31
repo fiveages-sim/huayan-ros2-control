@@ -1,4 +1,4 @@
-#include "huayan_ros2_control/huayan_hardware.h"
+#include "huayan_ros2_control/huayan_hardware.hpp"
 
 #include <arpa/inet.h>
 #include <chrono>
@@ -33,6 +33,12 @@ Callback HuayanHardware::on_init(
       commander_.arms_ = {1};
     } else {
       throw std::invalid_argument("invalid topology");
+    }
+    std::string impedance_error;
+    if (!parseArmControlConfig(
+        p, commander_.arms_, commander_.arm_control_config_, impedance_error))
+    {
+      throw std::invalid_argument("impedance: " + impedance_error);
     }
     if (!info_.rw_rate) {throw std::invalid_argument("positive rw_rate required");}
     if (info_.joints.size() != 7 * commander_.arms_.size()) {
@@ -123,8 +129,13 @@ Callback HuayanHardware::on_activate(const State &)
     commander_.finishSession();
     return Callback::ERROR;
   }
-  HY7CommanderRos2::Targets targets {};
+  Hy7Commander::Targets targets {};
   if (!commander_.collectTargets(targets, true)) {
+    commander_.fault_ = true;
+    commander_.finishSession();
+    return Callback::ERROR;
+  }
+  if (!commander_.startImpedance()) {
     commander_.fault_ = true;
     commander_.finishSession();
     return Callback::ERROR;

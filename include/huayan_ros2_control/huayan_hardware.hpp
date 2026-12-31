@@ -1,7 +1,7 @@
 #pragma once
 
 #include "hardware_interface/system_interface.hpp"
-#include "huayan_ros2_control/command.h"
+#include "huayan_ros2_control/command.hpp"
 
 namespace huayan_ros2_control
 {
@@ -23,6 +23,6 @@ public:
   Result write(const rclcpp::Time &, const rclcpp::Duration &) override;
 
 private:
-  HY7CommanderRos2 commander_;
+  Hy7Commander commander_;
 };
 }  // namespace huayan_ros2_control
