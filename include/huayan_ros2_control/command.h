@@ -1,75 +1,148 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include <hardware_interface/system_interface.hpp>
+#include <rclcpp/clock.hpp>
+#include <rclcpp/logger.hpp>
+
+#include "huayan_ros2_control/constants.hpp"
 
 namespace huayan_ros2_control
 {
-  constexpr double rad = 3.141592653589793 / 180.0;
-  using JointArray = std::array < double, 7 >;
+class HuayanHardware;
+using JointArray = std::array<double, constants::kJointCount>;
 
-  struct ArmFeedback
-  {
-    JointArray position {}, velocity {};
-    int fsm = -1;
-    bool ready = false, moving = false, safe = false, disabled = false;
-  };
+struct ArmFeedback
+{
+  JointArray position {}, velocity {};
+};
 
-  struct MotionLimits
-  {
-    double velocity, acceleration, jerk;
-  };
+enum class Fsm : int
+{
+  BoxDisconnected = 2,
+  EmergencyStopped = 5,
+  Blackout = 7,
+  SafetyIoError = 10,
+  Safeguarding = 12,
+  ControllerDisconnected = 14,
+  ControllerVersionError = 16,
+  EtherCatError = 17,
+  OutsideSafeSpace = 20,
+  CollisionStop = 21,
+  RobotError = 22,
+  Disabled = 24,
+  Moving = 25,
+  LongJogMoving = 26,
+  FreeDrive = 31,
+  Paused = 32,
+  Standby = 33,
+  ProgramRunning = 34,
+  ProgramHeld = 36,
+  ProgramStopped = 38,
+  PluginDisconnected = 39,
+  PluginError = 40,
+  LoadIdentify = 41,
+  LowTemperature = 43,
+  ForceFreeDrive = 46,
+  SafeMoveError = 52,
+};
 
-  // HRIF connections are process-global. Only the primary session has motion methods.
-  class HY7FeedbackSession
-  {
+class HY7CommanderRos2
+{
 public:
-    enum class Channel {Primary, Secondary};
-    explicit HY7FeedbackSession(Channel channel) : box_(channel == Channel::Primary ? 0u : 1u) {}
-    HY7FeedbackSession(const HY7FeedbackSession &) = delete;
-    HY7FeedbackSession & operator=(const HY7FeedbackSession &) = delete;
-    ~HY7FeedbackSession();
-
-    bool init(const std::string & host);
-    bool isConnected() const {return connected_;}
-    bool checkModel(unsigned id);
-    bool readStatus(unsigned id, ArmFeedback & feedback);
-    bool readJoints(unsigned id, ArmFeedback & feedback, bool read_velocity);
-    bool getCurrentJointStatus(unsigned id, ArmFeedback & feedback, bool read_velocity = true);
-    bool disconnect();
-    const char * operation() const {return operation_;}
-    int error() const {return error_;}
-
-protected:
-    bool check(const char * operation, int code);
+  HY7CommanderRos2();
+  ~HY7CommanderRos2();
+  friend class HuayanHardware;
 
 private:
-    const unsigned box_;
-    bool connected_ = false;
-    const char * operation_ = "";
-    int error_ = 0;
-  };
-
-  class HY7CommanderRos2 final : public HY7FeedbackSession
+  struct Joint
   {
-public:
-    HY7CommanderRos2() : HY7FeedbackSession(Channel::Primary) {}
-    bool checkLimits(
-      unsigned id, const JointArray & lower, const JointArray & upper,
-      const MotionLimits & limits);
-    bool preflightEnable(std::array<ArmFeedback, 2> & feedback);
-    bool enableOnce();
-    bool finishEnable();
-    bool ownsEnable() const {return disable_pending_;}
-    bool startServo(unsigned id, double cycle_s);
-    bool servoJ(unsigned id, const JointArray & target);
-    int stop(unsigned id);
-
-private:
-    enum class Phase {Enabling, Stopping, Disabling};
-    int waitForState(Phase phase);
-    enum class EnableAction {None, Enable, Adopt};
-    EnableAction prepared_ = EnableAction::None;
-    bool enable_attempted_ = false, disable_pending_ = false;
+    std::string pos, vel;
+    double lower = 0, upper = 0;  // Controller-reported range, used for startup checks.
+    double command_lower = 0, command_upper = 0;  // Controller range shrunk by 3 degrees per side.
+    hardware_interface::StateInterface::SharedPtr position_handle {}, velocity_handle {};
+    hardware_interface::CommandInterface::SharedPtr command_handle {};
+    double q = 0;
   };
+  enum class StopResult {Accepted, SecondStateRejection, Failed};
+  using Feedback = std::array<ArmFeedback, constants::kArmCount>;  // Indexed by cabinet arm ID.
+  using Targets = std::array<JointArray, constants::kArmCount>;   // Indexed by configured arm order.
+
+  struct StateChannel
+  {
+    int fd = -1;
+    std::thread thread;
+    std::atomic<bool> stop {false};
+    std::atomic<bool> failed {false};
+    std::mutex mutex;
+    ArmFeedback feedback {};
+    std::chrono::steady_clock::time_point received {};
+    std::uint64_t sequence = 0;
+  };
+
+  bool open();
+  bool disconnect();
+  bool check(const char * operation, int code);
+  bool reportError(unsigned id);
+  bool checkModel(unsigned id);
+  bool readJointRange(unsigned id, JointArray & lower, JointArray & upper);
+  bool readJoints(unsigned id, ArmFeedback & feedback, bool read_velocity);
+  bool readStreamJoints(unsigned id, ArmFeedback & feedback, bool read_velocity);
+  bool openStateChannel(unsigned id);
+  bool openServoChannel(unsigned id);
+  bool openHighSpeed();
+  bool waitForHighSpeedFeedback();
+  void stopHighSpeed();
+  void closeHighSpeed();
+  void stateLoop(unsigned id);
+  bool readFsm(int & fsm);
+  bool readFsmFor(unsigned id, int & fsm);
+  bool waitForFsm(int target, std::chrono::milliseconds timeout, int & fsm);
+  bool enableOnce();
+  bool finishEnable();
+  bool prepareController();
+  bool checkSafetyInputs(int fsm);
+  bool loadJointLimits();
+  bool checkStartupPose() const;
+  bool snapshot();
+  bool collectTargets(Targets & target, bool first);
+  bool push(bool first);
+  bool startServo(unsigned id);
+  bool waitForServoStart();
+  bool servoJ(unsigned id, const JointArray & target);
+  StopResult stop();
+  StopResult requestStops();
+  bool finishSession();
+  bool closeSession();
+  hardware_interface::return_type fail(const char * why);
+
+  rclcpp::Logger logger_;
+  rclcpp::Clock::SharedPtr clock_;
+  bool connected_ = false;
+  const char * operation_ = "";
+  int error_ = 0;
+  int last_fsm_ = -1;
+  bool disable_pending_ = false, disable_failed_ = false;
+  bool second_stop_pending_ = false;
+  std::string device_ip_;
+  std::vector<unsigned> arms_;
+  std::vector<Joint> joints_;
+  Feedback feedback_ {};
+  std::mutex primary_mutex_;
+  std::atomic<bool> fault_ {false};
+  std::atomic<bool> active_ {false};
+  bool export_velocity_ = true;
+  bool high_speed_open_ = false;
+  std::array<StateChannel, constants::kArmCount> state_channels_;
+  std::array<bool, constants::kArmCount> started_ {};
+  std::array<int, constants::kArmCount> servo_fds_ {};
+};
 }  // namespace huayan_ros2_control
